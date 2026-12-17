@@ -16,10 +16,27 @@ Run zig build check test.
 
 Consumers pin a revision and Zig content hash in build.zig.zon, then import
 the dependency's lua module. Initialize the owner in stable storage, use
-defer to release it, and consume returned values before the next run or
-deinit. Table iteration borrows its current key and value.
+defer to release it, and consume returned values before the next run, call or deinit. Table iteration
+borrows its current key and value; close nested iterators before advancing
+the parent. Copy strings that must survive a borrow.
 
-The first cut evaluates text with no standard libraries exposed to the
-script. Its instruction hook lives within Lua, and failures return from
-Lua's protected call without unwinding a Zig callback. No product schema,
-host I/O, or retained extension callbacks are exposed.
+By default no standard libraries or callback slots are admitted.
+initWithLibraries optionally exposes restricted base, string, table and math.
+Base omits protected calls, loaders, metatable access/mutation, collection
+control and host output; debug, coroutine, IO, OS and package are not exposed.
+This is a bounded trusted-script embedding, not an OS sandbox; instruction
+counts are not a wall-clock limit on native library functions.
+
+Opt in to a bounded number of persistent function handles with Limits.callbacks.
+retain copies the function into a private VM-owned table without invalidating
+the current iterator. call consumes one integer argument and a fresh
+instruction budget no larger than the VM maximum; it invalidates the previous
+result. Handles and script globals survive run/call and retire on deinit.
+No live iterator may straddle run/call; handles are only valid in their
+original initialized VM lifetime. The default zero-slot VM creates no
+callback table. The instruction hook lives within Lua, and failures return
+normally from Lua's protected call without unwinding a Zig callback.
+liveBytes/peakBytes account only for Lua allocations; lastDiagnostic copies
+up to 160 bytes of a string error independently of the Lua stack. Typed
+instruction and memory errors are returned separately. Product schema
+and all host I/O remain outside this module.

@@ -17,3 +17,15 @@ Forward the option at the dependency boundary; expose bundled upstream
 license for consumer installation. Both ReleaseSafe modes and the absence
 of system pkg-config metadata were tested on Home, including a standalone
 importing consumer. No persistent callback or schema policy in this cut.
+
+## Persistent bounded evaluation
+
+Keep default startup-only behavior and expose explicit restricted libraries,
+bounded per-VM callback slots, one integer argument, and per-call instruction
+budgets. Retain references in a private table via a protected Lua call. The
+trusted budget installer and hook are prepared once, never expose debug, and
+are reused for each script/callback. No foreign jump across an owned Zig
+callback. Diagnostics are a fixed copied prefix; report Lua allocator live
+and peak bytes separately from native process memory. No product types or
+host callbacks. Retained references expire together with the VM. The API
+preserves globals across runs, allowing trusted consumers to define helpers.
