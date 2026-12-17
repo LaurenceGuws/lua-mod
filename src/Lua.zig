@@ -161,6 +161,12 @@ fn installBudget(self: *Lua, instructions: u31) !void {
     try self.checkStatus(api.lua_pcallk(state, 1, 0, 0, 0, null));
 }
 
+/// Retire the borrowed result after the consumer has copied its native plan.
+/// Retained callbacks remain valid. No iterator may be live.
+pub fn discardResult(self: *Lua) void {
+    api.lua_settop(self.state, self.rootCount());
+}
+
 /// Evaluates text in this VM's existing environment. Returned value is borrowed
 /// until the next run/call or deinit. Retained callbacks survive until deinit.
 pub fn run(self: *Lua, source: []const u8) !Value {
@@ -479,6 +485,7 @@ test "nested stack borrows remain intact when retaining callbacks" {
         }
     }
     try std.testing.expect(seen_number);
+    vm.discardResult();
     const reply = try vm.call(callback.?, 41, 10_000);
     try std.testing.expectEqual(@as(?i64, 42), reply.integer());
 }

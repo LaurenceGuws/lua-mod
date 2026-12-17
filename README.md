@@ -18,7 +18,8 @@ Consumers pin a revision and Zig content hash in build.zig.zon, then import
 the dependency's lua module. Initialize the owner in stable storage, use
 defer to release it, and consume returned values before the next run, call or deinit. Table iteration
 borrows its current key and value; close nested iterators before advancing
-the parent. Scoped field access uses exact string keys without allocating;
+the parent. Discard the result once its native plan has been copied; retained
+callbacks survive. Scoped field access uses exact string keys without allocating;
 array access validates dense positive integer keys and visits numerical order.
 Copy strings that must survive a borrow.
 
