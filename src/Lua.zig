@@ -267,6 +267,35 @@ pub const Value = struct {
         return api.lua_toboolean(self.state, self.index) != 0;
     }
 
+    /// Borrow one exact string-keyed field without allocating a Lua key or
+    /// invoking metamethods. Close the field before advancing its parent.
+    pub fn field(self: Value, name: []const u8) !Field {
+        var entries = try self.table();
+        while (entries.next()) |entry| {
+            if (entry.key.string()) |key| {
+                if (std.mem.eql(u8, key, name)) return .{ .entries = entries, .value = entry.value };
+            }
+        }
+        return .{ .entries = entries, .value = null };
+    }
+
+    /// Validate exactly dense positive integer keys and borrow entries in
+    /// numerical order. Close before advancing the parent scope.
+    pub fn array(self: Value, max: usize) !Array {
+        var entries = try self.table();
+        defer entries.deinit();
+        const len = api.lua_rawlen(self.state, self.index);
+        if (len > max) return error.ArrayBounds;
+        var seen: usize = 0;
+        while (entries.next()) |entry| {
+            const key = entry.key.integer() orelse return error.SparseArray;
+            if (key < 1 or key > len) return error.SparseArray;
+            seen += 1;
+        }
+        if (seen != len) return error.SparseArray;
+        return .{ .value = self, .top = entries.top, .len = len };
+    }
+
     /// Iterates a table without coercing keys or invoking metamethods.
     pub fn table(self: Value) !Table {
         if (api.lua_type(self.state, self.index) != api.LUA_TTABLE) return error.ExpectedTable;
@@ -311,6 +340,75 @@ pub const Table = struct {
         self.* = undefined;
     }
 };
+
+/// Scoped named-field borrow; absent keys have a null value.
+pub const Field = struct {
+    entries: Table,
+    value: ?Value,
+
+    /// Restore the parent stack scope.
+    pub fn deinit(self: *Field) void {
+        self.entries.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Scoped ordered array borrow after strict dense-key validation.
+pub const Array = struct {
+    value: Value,
+    top: c_int,
+    len: usize,
+    cursor: usize = 0,
+
+    /// Borrow the next element until advance or deinit.
+    pub fn next(self: *Array) ?Value {
+        api.lua_settop(self.value.state, self.top);
+        if (self.cursor == self.len) return null;
+        self.cursor += 1;
+        const kind = api.lua_rawgeti(self.value.state, self.value.index, @intCast(self.cursor));
+        std.debug.assert(kind != api.LUA_TNIL);
+        return .{ .state = self.value.state, .index = self.top + 1 };
+    }
+
+    /// Restore the parent stack scope.
+    pub fn deinit(self: *Array) void {
+        api.lua_settop(self.value.state, self.top);
+        self.* = undefined;
+    }
+};
+
+test "fields and dense arrays preserve numerical order and nested stack borrows" {
+    var vm: Lua = undefined;
+    try vm.init(.{});
+    defer vm.deinit();
+    const root = try vm.run("return {items={[3]=33,[1]=11,[2]=22}, marker=true}");
+    {
+        var field = try root.field("items");
+        defer field.deinit();
+        var items = try field.value.?.array(3);
+        defer items.deinit();
+        for ([_]i64{ 11, 22, 33 }) |want| {
+            try std.testing.expectEqual(@as(?i64, want), items.next().?.integer());
+        }
+        try std.testing.expect(items.next() == null);
+    }
+    {
+        var field = try root.field("marker");
+        defer field.deinit();
+        try std.testing.expectEqual(@as(?bool, true), field.value.?.boolean());
+    }
+    {
+        var field = try root.field("missing");
+        defer field.deinit();
+        try std.testing.expect(field.value == null);
+    }
+    for ([_][]const u8{ "return {[1]=1,[3]=3}", "return {1,x=2}", "return {[0]=1}" }) |source| {
+        const value = try vm.run(source);
+        try std.testing.expectError(error.SparseArray, value.array(8));
+    }
+    const oversized = try vm.run("return {1,2,3}");
+    try std.testing.expectError(error.ArrayBounds, oversized.array(2));
+}
 
 test "execution distinguishes source, instruction, and heap limits" {
     var vm: Lua = undefined;

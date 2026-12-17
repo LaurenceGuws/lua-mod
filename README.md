@@ -18,7 +18,9 @@ Consumers pin a revision and Zig content hash in build.zig.zon, then import
 the dependency's lua module. Initialize the owner in stable storage, use
 defer to release it, and consume returned values before the next run, call or deinit. Table iteration
 borrows its current key and value; close nested iterators before advancing
-the parent. Copy strings that must survive a borrow.
+the parent. Scoped field access uses exact string keys without allocating;
+array access validates dense positive integer keys and visits numerical order.
+Copy strings that must survive a borrow.
 
 By default no standard libraries or callback slots are admitted.
 initWithLibraries optionally exposes restricted base, string, table and math.
