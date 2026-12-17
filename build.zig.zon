@@ -3,5 +3,8 @@
     .version = "0.1.0-dev",
     .fingerprint = 0x551caecee1037063,
     .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .lua = .{ .url = "git+https://github.com/lua/lua.git#7579fc9d7ed90240487251dfb69168f8e64e9294", .hash = "N-V-__8AALSzGwASHwzr2PG7S5j3bYD1IYbqfREL29ThiScN", .lazy = true },
+    },
     .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", ".zig-audit.json" },
 }
