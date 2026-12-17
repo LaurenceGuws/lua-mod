@@ -1,0 +1,7 @@
+.{
+    .name = .lua_mod,
+    .version = "0.1.0-dev",
+    .fingerprint = 0x551caecee1037063,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", ".zig-audit.json" },
+}
