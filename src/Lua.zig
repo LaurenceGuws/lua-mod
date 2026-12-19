@@ -224,6 +224,26 @@ pub fn call(self: *Lua, callback: Callback, argument: i64, instructions: u31) !V
     return .{ .state = state, .index = roots + 1 };
 }
 
+/// Passes the current borrowed result directly into a retained callback.
+/// Like call(), this consumes the previous result and uses a fresh budget.
+pub fn callWithResult(self: *Lua, callback: Callback, instructions: u31) !Value {
+    self.diagnostic_len = 0;
+    if (callback.owner != self or callback.slot == 0 or callback.slot > self.retained)
+        return error.InvalidCallback;
+    if (instructions == 0 or instructions > self.limits.instructions) return error.InvalidLimits;
+    const state = self.state;
+    const roots = self.rootCount();
+    if (api.lua_gettop(state) != roots + 1) return error.ExpectedResult;
+    errdefer api.lua_settop(state, roots);
+    if (api.lua_checkstack(state, 4) == 0) return error.OutOfMemory;
+    if (api.lua_rawgeti(state, 2, callback.slot) != api.LUA_TFUNCTION) return error.InvalidCallback;
+    api.lua_rotate(state, roots + 1, 1);
+    defer api.lua_sethook(state, null, 0, 0);
+    try self.installBudget(instructions);
+    try self.checkStatus(api.lua_pcallk(state, 1, 1, 0, 0, null));
+    return .{ .state = state, .index = roots + 1 };
+}
+
 fn checkStatus(self: *Lua, status: c_int) !void {
     const state = self.state;
     switch (status) {
@@ -539,4 +559,16 @@ test "initialization failure and disabled callback path are bounded" {
     defer vm.deinit();
     const value = try vm.run("return function() end");
     try std.testing.expectError(error.CallbackLimit, vm.retain(value));
+}
+
+test "pass a borrowed Lua result to a private retained callback" {
+    var vm: Lua = undefined;
+    try vm.init(.{ .callbacks = 1 });
+    defer vm.deinit();
+    const fn_ref = try vm.retain(try vm.run("return function(value) return value.items[2] end"));
+    const input = try vm.run("return { items = { 41, 42 } }");
+    try std.testing.expect(input.integer() == null);
+    try std.testing.expectEqual(@as(?i64, 42), (try vm.callWithResult(fn_ref, 1000)).integer());
+    vm.discardResult();
+    try std.testing.expectError(error.ExpectedResult, vm.callWithResult(fn_ref, 1000));
 }
