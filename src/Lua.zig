@@ -58,6 +58,13 @@ pub const Callback = struct {
     slot: u16,
 };
 
+/// Stable native source adapter. The consumer owns source lookup, storage,
+/// and lifetime. Return a byte count after writing into storage, or null.
+pub const SourceProvider = struct {
+    storage: []u8,
+    read: *const fn (*SourceProvider, []const u8) ?usize,
+};
+
 state: *api.lua_State,
 heap: Heap,
 limits: Limits,
@@ -264,6 +271,55 @@ pub fn callWithResult(self: *Lua, callback: Callback, instructions: u31) !Value 
     try self.installBudget(instructions);
     try self.checkStatus(api.lua_pcallk(state, 1, 1, 0, 0, null));
     return .{ .state = state, .index = roots + 1 };
+}
+
+/// Give a trusted bootstrap callback a private source compiler and its
+/// provider. The provider and its storage must outlive any retained use.
+pub fn callWithSourceProvider(self: *Lua, callback: Callback, provider: *SourceProvider) !Value {
+    self.diagnostic_len = 0;
+    if (callback.owner != self or callback.slot == 0 or callback.slot > self.retained)
+        return error.InvalidCallback;
+    if (provider.storage.len == 0 or provider.storage.len > self.limits.source_bytes)
+        return error.InvalidSourceSize;
+    const state = self.state;
+    const roots = self.rootCount();
+    api.lua_settop(state, roots);
+    errdefer api.lua_settop(state, roots);
+    if (api.lua_checkstack(state, 6) == 0) return error.OutOfMemory;
+    if (api.lua_rawgeti(state, 2, callback.slot) != api.LUA_TFUNCTION) return error.InvalidCallback;
+    api.lua_pushcclosure(state, compileSource, 0);
+    api.lua_pushlightuserdata(state, provider);
+    defer api.lua_sethook(state, null, 0, 0);
+    try self.installBudget(self.limits.instructions);
+    try self.checkStatus(api.lua_pcallk(state, 2, 1, 0, 0, null));
+    return .{ .state = state, .index = roots + 1 };
+}
+
+// Source lookup returns normally before Lua compiles the text. lua_load
+// protects parsing; the returned chunk runs in Lua under the enclosing hook.
+fn compileSource(raw: ?*api.lua_State) callconv(.c) c_int {
+    const state = raw orelse return 0;
+    if (api.lua_type(state, 1) != api.LUA_TLIGHTUSERDATA or
+        api.lua_type(state, 2) != api.LUA_TSTRING or api.lua_type(state, 3) != api.LUA_TTABLE) return 0;
+    const context = api.lua_touserdata(state, 1) orelse return 0;
+    // zig-audit: acknowledge ptr_cast
+    // reason: The trusted bootstrap receives this exact SourceProvider pointer.
+    // zig-audit: acknowledge align_cast
+    // reason: The trusted bootstrap receives an aligned SourceProvider.
+    const provider: *SourceProvider = @ptrCast(@alignCast(context));
+    var len: usize = 0;
+    const name = api.lua_tolstring(state, 2, &len) orelse return 0;
+    const size = provider.read(provider, name[0..len]) orelse return 0;
+    if (size == 0 or size > provider.storage.len or api.lua_checkstack(state, 3) == 0) return 0;
+    const name_z = api.lua_tolstring(state, 2, null) orelse return 0;
+    if (api.luaL_loadbufferx(state, provider.storage.ptr, size, name_z, "t") != api.LUA_OK) {
+        api.lua_pushnil(state);
+        api.lua_rotate(state, -2, 1);
+        return 2;
+    }
+    api.lua_pushvalue(state, 3);
+    if (api.lua_setupvalue(state, -2, 1) == null) return 0;
+    return 1;
 }
 
 fn checkStatus(self: *Lua, status: c_int) !void {
@@ -605,4 +661,28 @@ test "separate config chunk sees only its supplied environment" {
     try std.testing.expectEqual(@as(?i64, 42), result.integer());
     const leaked = try vm.run("return written == nil and private == 123");
     try std.testing.expectEqual(@as(?bool, true), leaked.boolean());
+}
+
+test "source provider returns a text-only chunk in the given environment under the caller budget" {
+    const Fixture = struct {
+        fn read(provider: *SourceProvider, name: []const u8) ?usize {
+            const source = if (std.mem.eql(u8, name, "good")) "return value, os" else if (std.mem.eql(u8, name, "loop")) "while true do end" else if (std.mem.eql(u8, name, "bad")) "this is not Lua" else return null;
+            @memcpy(provider.storage[0..source.len], source);
+            return source.len;
+        }
+    };
+    var storage: [64]u8 = undefined;
+    var provider: SourceProvider = .{ .storage = &storage, .read = Fixture.read };
+    var vm: Lua = undefined;
+    try vm.initWithLibraries(.{ .callbacks = 2 }, .{ .base = true });
+    defer vm.deinit();
+    const setup = try vm.retain(try vm.run(
+        "return function(compile, ctx) return function(n) " ++
+            "local chunk, why = compile(ctx, n == 1 and 'good' or n == 2 and 'loop' or 'bad', { value = 42 }) " ++
+            "if not chunk then return why end local value, host = chunk() assert(host == nil) return value end end",
+    ));
+    const use = try vm.retain(try vm.callWithSourceProvider(setup, &provider));
+    try std.testing.expectEqual(42, (try vm.call(use, 1, 100_000)).integer().?);
+    try std.testing.expectError(error.InstructionLimit, vm.call(use, 2, 100_000));
+    try std.testing.expect((try vm.call(use, 3, 100_000)).string() != null);
 }
