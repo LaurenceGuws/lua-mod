@@ -295,6 +295,46 @@ pub fn callWithSourceProvider(self: *Lua, callback: Callback, provider: *SourceP
     return .{ .state = state, .index = roots + 1 };
 }
 
+/// Hand one private, bounded integer function to a trusted Lua bootstrap.
+/// The supplied operation must finish synchronously without re-entering Lua.
+pub fn callWithIntegerFunction(
+    self: *Lua,
+    callback: Callback,
+    comptime input_count: u4,
+    comptime output_count: u4,
+    comptime operation: fn ([input_count]i64) ?[output_count]i64,
+) !Value {
+    self.diagnostic_len = 0;
+    if (callback.owner != self or callback.slot == 0 or callback.slot > self.retained)
+        return error.InvalidCallback;
+    const state = self.state;
+    const roots = self.rootCount();
+    api.lua_settop(state, roots);
+    errdefer api.lua_settop(state, roots);
+    if (api.lua_checkstack(state, 5) == 0) return error.OutOfMemory;
+    if (api.lua_rawgeti(state, 2, callback.slot) != api.LUA_TFUNCTION) return error.InvalidCallback;
+    const Adapter = struct {
+        fn invoke(raw: ?*api.lua_State) callconv(.c) c_int {
+            const vm = raw orelse return 0;
+            if (api.lua_gettop(vm) != input_count) return 0;
+            var args: [input_count]i64 = undefined;
+            for (&args, 1..) |*arg, index| {
+                const slot: c_int = @intCast(index);
+                if (api.lua_isinteger(vm, slot) == 0) return 0;
+                arg.* = api.lua_tointegerx(vm, slot, null);
+            }
+            const result = operation(args) orelse return 0;
+            for (result) |value| api.lua_pushinteger(vm, value);
+            return output_count;
+        }
+    };
+    api.lua_pushcclosure(state, Adapter.invoke, 0);
+    defer api.lua_sethook(state, null, 0, 0);
+    try self.installBudget(self.limits.instructions);
+    try self.checkStatus(api.lua_pcallk(state, 1, 1, 0, 0, null));
+    return .{ .state = state, .index = roots + 1 };
+}
+
 // Source lookup returns normally before Lua compiles the text. lua_load
 // protects parsing; the returned chunk runs in Lua under the enclosing hook.
 fn compileSource(raw: ?*api.lua_State) callconv(.c) c_int {
@@ -685,4 +725,25 @@ test "source provider returns a text-only chunk in the given environment under t
     try std.testing.expectEqual(42, (try vm.call(use, 1, 100_000)).integer().?);
     try std.testing.expectError(error.InstructionLimit, vm.call(use, 2, 100_000));
     try std.testing.expect((try vm.call(use, 3, 100_000)).string() != null);
+}
+
+test "private integer function returns exact values and refuses coercion" {
+    const Fixture = struct {
+        fn coordinates(args: [2]i64) ?[2]i64 {
+            if (args[0] < 0 or args[1] < 0) return null;
+            return .{ args[1], args[0] };
+        }
+    };
+    var vm: Lua = undefined;
+    try vm.init(.{ .callbacks = 2 });
+    defer vm.deinit();
+    const install = try vm.retain(try vm.run(
+        "return function(project) return function() " ++
+            "local b, a = project(4, 2) " ++
+            "return b == 2 and a == 4 and project(1) == nil and project(-1, 2) == nil " ++
+            "and project(1.0, 2) == nil and project('1', 2) == nil and project(1,2,3) == nil end end",
+    ));
+    const check = try vm.retain(try vm.callWithIntegerFunction(install, 2, 2, Fixture.coordinates));
+    try std.testing.expectEqual(@as(?bool, true), (try vm.call(check, 0, 1000)).boolean());
+    try std.testing.expectEqual(@as(?bool, true), (try vm.run("return project == nil")).boolean());
 }
