@@ -183,6 +183,28 @@ pub fn run(self: *Lua, source: []const u8) !Value {
     return .{ .state = state, .index = roots + 1 };
 }
 
+/// Evaluates a separate text chunk using the current result as its environment.
+/// The result must be a table and no stack iterator may be live.
+pub fn runWithEnvironment(self: *Lua, source: []const u8) !Value {
+    self.diagnostic_len = 0;
+    if (source.len == 0 or source.len > self.limits.source_bytes) return error.InvalidSourceSize;
+    const state = self.state;
+    const roots = self.rootCount();
+    if (api.lua_gettop(state) != roots + 1 or api.lua_type(state, roots + 1) != api.LUA_TTABLE)
+        return error.ExpectedEnvironment;
+    errdefer api.lua_settop(state, roots);
+    if (api.lua_checkstack(state, 4) == 0) return error.OutOfMemory;
+    try self.checkStatus(api.luaL_loadbufferx(state, source.ptr, source.len, "config", "t"));
+    api.lua_pushvalue(state, roots + 1);
+    if (api.lua_setupvalue(state, -2, 1) == null) return error.ExpectedEnvironment;
+    api.lua_rotate(state, roots + 1, -1);
+    api.lua_settop(state, roots + 1);
+    defer api.lua_sethook(state, null, 0, 0);
+    try self.installBudget(self.limits.instructions);
+    try self.checkStatus(api.lua_pcallk(state, 0, 1, 0, 0, null));
+    return .{ .state = state, .index = roots + 1 };
+}
+
 /// Retains a borrowed function without disturbing the caller's stack iterator.
 /// Handles are bounded by the VM callback limit and are retired by deinit.
 pub fn retain(self: *Lua, value: Value) !Callback {
@@ -571,4 +593,16 @@ test "pass a borrowed Lua result to a private retained callback" {
     try std.testing.expectEqual(@as(?i64, 42), (try vm.callWithResult(fn_ref, 1000)).integer());
     vm.discardResult();
     try std.testing.expectError(error.ExpectedResult, vm.callWithResult(fn_ref, 1000));
+}
+
+test "separate config chunk sees only its supplied environment" {
+    var vm: Lua = undefined;
+    try vm.init(.{});
+    defer vm.deinit();
+    const environment = try vm.run("private = 123; return { allowed = 42 }");
+    try std.testing.expect(environment.integer() == null);
+    const result = try vm.runWithEnvironment("written = 456; return private or allowed");
+    try std.testing.expectEqual(@as(?i64, 42), result.integer());
+    const leaked = try vm.run("return written == nil and private == 123");
+    try std.testing.expectEqual(@as(?bool, true), leaked.boolean());
 }
