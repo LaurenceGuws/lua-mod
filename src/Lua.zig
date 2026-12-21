@@ -52,10 +52,10 @@ pub const Libraries = struct {
     math: bool = false,
 };
 
-/// A retained function, valid only during its owning VM lifetime.
+/// A retained function, valid until released or its VM closes.
 pub const Callback = struct {
     owner: *Lua,
-    slot: u16,
+    slot: i64,
 };
 
 /// Stable native source adapter. The consumer owns source lookup, storage,
@@ -69,6 +69,7 @@ state: *api.lua_State,
 heap: Heap,
 limits: Limits,
 retained: u16 = 0,
+next_callback: i64 = -1,
 diagnostic: [160]u8 = undefined,
 diagnostic_len: usize = 0,
 
@@ -213,7 +214,7 @@ pub fn runWithEnvironment(self: *Lua, source: []const u8) !Value {
 }
 
 /// Retains a borrowed function without disturbing the caller's stack iterator.
-/// Handles are bounded by the VM callback limit and are retired by deinit.
+/// Simultaneously retained handles are bounded by the VM callback limit.
 pub fn retain(self: *Lua, value: Value) !Callback {
     self.diagnostic_len = 0;
     const state = self.state;
@@ -223,21 +224,39 @@ pub fn retain(self: *Lua, value: Value) !Callback {
     if (api.lua_checkstack(state, 5) == 0) return error.OutOfMemory;
     const top = api.lua_gettop(state);
     defer api.lua_settop(state, top);
-    const slot = self.retained + 1;
+    if (self.next_callback == std.math.minInt(i64)) return error.CallbackIdExhausted;
+    const slot = self.next_callback;
     api.lua_pushvalue(state, 3);
     api.lua_pushvalue(state, 2);
     api.lua_pushinteger(state, slot);
     api.lua_pushvalue(state, value.index);
     try self.checkStatus(api.lua_pcallk(state, 3, 0, 0, 0, null));
-    self.retained = slot;
+    self.retained += 1;
+    self.next_callback -= 1;
     return .{ .owner = self, .slot = slot };
+}
+
+/// Retire an exact callback without changing existing stack borrows.
+pub fn release(self: *Lua, callback: Callback) !void {
+    if (callback.owner != self or callback.slot >= 0 or callback.slot <= self.next_callback)
+        return error.InvalidCallback;
+    const state = self.state;
+    if (api.lua_checkstack(state, 1) == 0) return error.OutOfMemory;
+    const top = api.lua_gettop(state);
+    defer api.lua_settop(state, top);
+    if (api.lua_rawgeti(state, 2, callback.slot) != api.LUA_TFUNCTION) return error.InvalidCallback;
+    api.lua_settop(state, top);
+    api.lua_pushnil(state);
+    // The key exists and deletion cannot allocate or invoke Lua.
+    api.lua_rawseti(state, 2, callback.slot);
+    self.retained -= 1;
 }
 
 /// Invokes a retained function with one integer argument and a fresh bounded
 /// instruction budget. No borrowed stack iterator may be live during a call.
 pub fn call(self: *Lua, callback: Callback, argument: i64, instructions: u31) !Value {
     self.diagnostic_len = 0;
-    if (callback.owner != self or callback.slot == 0 or callback.slot > self.retained)
+    if (callback.owner != self or callback.slot >= 0 or callback.slot <= self.next_callback)
         return error.InvalidCallback;
     if (instructions == 0 or instructions > self.limits.instructions) return error.InvalidLimits;
     const state = self.state;
@@ -257,7 +276,7 @@ pub fn call(self: *Lua, callback: Callback, argument: i64, instructions: u31) !V
 /// Like call(), this consumes the previous result and uses a fresh budget.
 pub fn callWithResult(self: *Lua, callback: Callback, instructions: u31) !Value {
     self.diagnostic_len = 0;
-    if (callback.owner != self or callback.slot == 0 or callback.slot > self.retained)
+    if (callback.owner != self or callback.slot >= 0 or callback.slot <= self.next_callback)
         return error.InvalidCallback;
     if (instructions == 0 or instructions > self.limits.instructions) return error.InvalidLimits;
     const state = self.state;
@@ -277,7 +296,7 @@ pub fn callWithResult(self: *Lua, callback: Callback, instructions: u31) !Value 
 /// provider. The provider and its storage must outlive any retained use.
 pub fn callWithSourceProvider(self: *Lua, callback: Callback, provider: *SourceProvider) !Value {
     self.diagnostic_len = 0;
-    if (callback.owner != self or callback.slot == 0 or callback.slot > self.retained)
+    if (callback.owner != self or callback.slot >= 0 or callback.slot <= self.next_callback)
         return error.InvalidCallback;
     if (provider.storage.len == 0 or provider.storage.len > self.limits.source_bytes)
         return error.InvalidSourceSize;
@@ -305,7 +324,7 @@ pub fn callWithIntegerFunction(
     comptime operation: fn ([input_count]i64) ?[output_count]i64,
 ) !Value {
     self.diagnostic_len = 0;
-    if (callback.owner != self or callback.slot == 0 or callback.slot > self.retained)
+    if (callback.owner != self or callback.slot >= 0 or callback.slot <= self.next_callback)
         return error.InvalidCallback;
     const state = self.state;
     const roots = self.rootCount();
@@ -746,4 +765,21 @@ test "private integer function returns exact values and refuses coercion" {
     const check = try vm.retain(try vm.callWithIntegerFunction(install, 2, 2, Fixture.coordinates));
     try std.testing.expectEqual(@as(?bool, true), (try vm.call(check, 0, 1000)).boolean());
     try std.testing.expectEqual(@as(?bool, true), (try vm.run("return project == nil")).boolean());
+}
+
+test "callback release returns capacity without reviving a stale handle" {
+    var vm: Lua = undefined;
+    try vm.init(.{ .callbacks = 1 });
+    defer vm.deinit();
+    const value = try vm.run("return function(n) return n + 1 end");
+    const first = try vm.retain(value);
+    try vm.release(first);
+    for (0..1000) |_| {
+        const next = try vm.retain(value);
+        try std.testing.expectError(error.InvalidCallback, vm.release(first));
+        try vm.release(next);
+    }
+    const last = try vm.retain(value);
+    try std.testing.expectError(error.InvalidCallback, vm.call(first, 1, 1000));
+    try std.testing.expectEqual(@as(?i64, 3), (try vm.call(last, 2, 1000)).integer());
 }
