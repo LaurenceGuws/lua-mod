@@ -23,6 +23,33 @@ callbacks survive. Scoped field access uses exact string keys without allocating
 array access validates dense positive integer keys and visits numerical order.
 Copy strings that must survive a borrow.
 
+For declarative data, copy a Lua result into the product's existing Zig schema:
+
+```zig
+const Profile = struct {
+    name: []const u8,
+    packages: []const []const u8 = &.{},
+};
+var vm: Lua = undefined;
+try vm.init(.{});
+defer vm.deinit();
+var arena = std.heap.ArenaAllocator.init(allocator);
+defer arena.deinit();
+var diagnostic: Lua.Decode.Diagnostic = .{};
+const profile = try (try vm.run(source)).decode(Profile, arena.allocator(), .{
+    .diagnostic = &diagnostic,
+});
+```
+
+The result owns its copied strings and arrays in the caller's arena, independent
+of VM lifetime. Struct fields follow their Zig defaults; unknown keys, missing
+required fields, sparse arrays, type coercions and out-of-range integers fail.
+Use a fresh arena for the decode and discard it on failure. Native copy bytes,
+item count and nesting are bounded separately from Lua execution; a first-failure
+path is available in the optional diagnostic. The decoder accepts exact booleans,
+integers, string enums, strings, slices, optional fields and ordinary structs.
+Product-level semantic validation remains the consumer's responsibility.
+
 By default no standard libraries or callback slots are admitted.
 initWithLibraries optionally exposes restricted base, string, table and math.
 Base omits protected calls, loaders, metatable access/mutation, collection

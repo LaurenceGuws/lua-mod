@@ -405,10 +405,18 @@ fn sameMarker(state: *api.lua_State, heap: *Heap) bool {
     return api.lua_touserdata(state, -1) == @as(CMemory, heap);
 }
 
+/// Strict declaration decoding into native Zig schema values.
+pub const Decode = @import("decode.zig");
+
 /// A borrowed stack value. Iteration entries expire on the next turn.
 pub const Value = struct {
     state: *api.lua_State,
     index: c_int,
+
+    /// Copy a declaration into a caller-owned Zig arena.
+    pub fn decode(self: Value, comptime T: type, arena: std.mem.Allocator, options: Decode.Options) Decode.Error!T {
+        return Decode.value(T, self, arena, options);
+    }
 
     /// Returns only actual Lua strings; does not coerce numbers or allocate.
     pub fn string(self: Value) ?[]const u8 {
@@ -782,4 +790,10 @@ test "callback release returns capacity without reviving a stale handle" {
     const last = try vm.retain(value);
     try std.testing.expectError(error.InvalidCallback, vm.call(first, 1, 1000));
     try std.testing.expectEqual(@as(?i64, 3), (try vm.call(last, 2, 1000)).integer());
+}
+
+test {
+    // zig-audit: acknowledge discard
+    // reason: Discover tests in the owned declaration decoder.
+    _ = Decode;
 }
